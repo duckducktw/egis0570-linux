@@ -29,6 +29,10 @@ _patches=(
   0011-egis0570touch-drop-stale-threshold.patch
   0012-egis0570touch-stricter-adaptive.patch
   0013-egis0570touch-recalibrate-bad-reference.patch
+  0014-egis0570touch-validate-EGIS0570_NCC_THRESHOLD-and-en.patch
+  0015-egis0570touch-harden-adaptive-side-store-file-and-di.patch
+  0016-egis0570touch-add-fuzz-style-template-deserialisatio.patch
+  0017-egis0570touch-gate-NCC-by-peak-to-sidelobe-ratio-PSR.patch
 )
 source=("git+https://gitlab.freedesktop.org/libfprint/libfprint.git#tag=v$pkgver"
         "${_patches[@]}")

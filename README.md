@@ -34,7 +34,8 @@ Usable day to day on the tested laptop, but **experimental**, and
 | Stock `egis0570` | ~0% | n/a | n/a |
 | SIFT (patches 0001–0004 only) | ~18% | — | ~0.4 s |
 | 0001–0009, threshold 0.38 | ~92% | max 0.468, **12 accepted** | ~0.1 s |
-| **0001–0013, threshold 0.49** | **~78%** | max 0.468, 0 accepted | ~0.1 s |
+| 0001–0013, threshold 0.49 | ~78% | max 0.468, 0 accepted | ~0.1 s |
+| **0001–0017, PSR-gated NCC, threshold 0.49** | **~86.5%** (89.2% @0.41) | **max 0.387**, 0 accepted | ~0.1 s |
 
 ## Install from a release (Ubuntu 26.04 / Fedora 44 / Arch)
 
@@ -63,7 +64,7 @@ Revert to the distribution library: `./install.sh --revert`.
 A distro update of `libfprint` overwrites the installed library. Re-run
 `./install.sh` after such an update.
 
-## Patches 0006–0013
+## Patches 0006–0017
 
 - **0006** drops the legacy `egis0570` umockdev replay test: its recording is a
   `1c7a:0570` device, which is now owned by `egis0570touch`. Without this the
@@ -98,6 +99,24 @@ A distro update of `libfprint` overwrites the installed library. Re-run
   read) was on the sensor as it reopened: the empty-sensor reference was then
   too high and every touch read as empty. A reference that the empty sensor
   reads clearly below is now retaken automatically.
+- **0014** hardens `EGIS0570_NCC_THRESHOLD` parsing (rejects NaN, Inf, `<= 0`,
+  `> 1`, overflow/underflow, and trailing garbage; falls back to `0.49`) and
+  enforces fail-closed matching across empty/corrupt original galleries,
+  non-finite values, and zero/mismatched scores.
+- **0015** hardens the adaptive side store (`/var/lib/fprint/.egis0570-adaptive/`):
+  verifies directory and file ownership (`st_uid == geteuid()`), rejects
+  group/world-writable modes and symlinks (`O_NOFOLLOW` + `fstat` regular-file
+  checks), and writes via atomic `openat(O_EXCL)` + `renameat()`.
+- **0016** adds fuzz-style unit tests for template deserialisation (truncation,
+  overflow dimensions, NaN/Inf/subnormal scales, random byte blobs) and
+  fail-closed comparisons.
+- **0017** gates NCC scores by the correlation surface's Peak-to-Sidelobe Ratio
+  (`min(1.0, p1 * min(1.15, PSR / 7.0))`). Parallel-ridge coincidences from
+  unrelated fingers have low PSR (3.8–5.4) and are attenuated, lowering the
+  impostor maximum from 0.468 to **0.387** on live3 (0.311 to **0.258** on
+  collect1) while lifting single-press genuine acceptance at 0.49 from ~78% to
+  **~86.5%** (89.2% at 0-FAR +0.02), with no template format change (still v3)
+  and negligible verify-time cost (~15.5–17.1 ms for 20 samples).
 
 ## What patch 0005 changes
 

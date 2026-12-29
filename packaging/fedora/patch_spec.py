@@ -15,7 +15,11 @@ patches = ['0001-egis0570-pixman.patch', '0002-egis0570-touch.patch',
            '0010-egis0570touch-safe-defaults.patch',
            '0011-egis0570touch-drop-stale-threshold.patch',
            '0012-egis0570touch-stricter-adaptive.patch',
-           '0013-egis0570touch-recalibrate-bad-reference.patch']
+           '0013-egis0570touch-recalibrate-bad-reference.patch',
+           '0014-egis0570touch-validate-EGIS0570_NCC_THRESHOLD-and-en.patch',
+           '0015-egis0570touch-harden-adaptive-side-store-file-and-di.patch',
+           '0016-egis0570touch-add-fuzz-style-template-deserialisatio.patch',
+           '0017-egis0570touch-gate-NCC-by-peak-to-sidelobe-ratio-PSR.patch']
 lines = ''.join('Patch%d:         %s\n' % (100 + i, n) for i, n in enumerate(patches))
 s = re.sub(r'(Source0:[^\n]*\n)', r'\1\n# egis0570touch: https://github.com/duckducktw/egis0570-linux\n' + lines.replace('\\', '\\\\'), s, count=1)
 s = s.replace('BuildRequires:  libgudev-devel\n',

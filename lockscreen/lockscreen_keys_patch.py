@@ -110,7 +110,7 @@ if FP2 not in u:
         "            interval: 2000\n"
         "            property var auth: null\n"
         "            onTriggered: {\n"
-        "                if (auth && !authenticator.unlocked)\n"
+        "                if (auth && !authenticator.unlocked && !graceLockTimer.running)\n"
         "                    auth.tryUnlock();\n"
         "            }\n"
         "        }\n"

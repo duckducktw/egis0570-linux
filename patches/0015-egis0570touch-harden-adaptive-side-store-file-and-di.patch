@@ -1,0 +1,431 @@
+From 29b2882fb35161744da3a73b5b3b7c1b350749c0 Mon Sep 17 00:00:00 2001
+From: duckducktw <dianasogooda@gmail.com>
+Date: Tue, 29 Dec 2026 16:19:07 +0800
+Subject: [PATCH 15/17] egis0570touch: harden adaptive side-store file and
+ directory checks
+
+---
+ libfprint/drivers/egis0570touch.c | 186 +++++++++++++++++++++++++++---
+ tests/test-egis0570touch-driver.c | 131 +++++++++++++++++++++
+ 2 files changed, 300 insertions(+), 17 deletions(-)
+
+diff --git a/libfprint/drivers/egis0570touch.c b/libfprint/drivers/egis0570touch.c
+index 83dd4f17..40089e04 100644
+--- a/libfprint/drivers/egis0570touch.c
++++ b/libfprint/drivers/egis0570touch.c
+@@ -8,8 +8,11 @@
+ #include "egis0570touch-proto.h"
+ #include "egis0570touch-match.h"
+ #include <errno.h>
++#include <fcntl.h>
+ #include <math.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <glib/gstdio.h>
+ 
+ #define FRAME_PIXELS (EGIS0570_IMGWIDTH * EGIS0570_IMGHEIGHT)
+@@ -146,12 +149,61 @@ adapt_enabled (void)
+ }
+ 
+ static char *
+-adapt_path (GVariant *template)
++adapt_filename (GVariant *template)
+ {
+   g_autofree char *sum = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+                                                       g_variant_get_data (template),
+                                                       g_variant_get_size (template));
+-  return g_strdup_printf ("%s/%s.bin", adapt_dir (), sum);
++  return g_strdup_printf ("%s.bin", sum);
++}
++
++/* Open the adaptive side-store directory without following symlinks and verify
++ * it is a directory owned by our effective UID and not group/world writable.
++ * Returns a directory fd (>= 0) or -1 (fail-closed) on any violation. */
++static int
++adapt_open_dir (gboolean create)
++{
++  const char *dir = adapt_dir ();
++  struct stat st;
++  if (create && lstat (dir, &st) != 0 && errno == ENOENT)
++    {
++      if (g_mkdir_with_parents (dir, 0700) != 0)
++        {
++          fp_dbg ("adaptive dir '%s' mkdir failed: %s", dir, g_strerror (errno));
++          return -1;
++        }
++    }
++  int dfd = open (dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++  if (dfd < 0)
++    {
++      if (create || errno != ENOENT)
++        fp_dbg ("adaptive dir '%s' rejected on open: %s", dir, g_strerror (errno));
++      return -1;
++    }
++  if (fstat (dfd, &st) != 0 || !S_ISDIR (st.st_mode) ||
++      st.st_uid != geteuid () || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
++    {
++      fp_dbg ("adaptive dir '%s' failed security check (uid=%u euid=%u mode=%04o)",
++              dir, (unsigned) st.st_uid, (unsigned) geteuid (),
++              (unsigned) (st.st_mode & 07777));
++      close (dfd);
++      return -1;
++    }
++  return dfd;
++}
++
++static gboolean
++adapt_file_stat_ok (const struct stat *st, const char *name)
++{
++  if (!S_ISREG (st->st_mode) || st->st_uid != geteuid () ||
++      (st->st_mode & (S_IWGRP | S_IWOTH)) != 0)
++    {
++      fp_dbg ("adaptive file '%s' failed security check (uid=%u euid=%u mode=%04o)",
++              name, (unsigned) st->st_uid, (unsigned) geteuid (),
++              (unsigned) (st->st_mode & 07777));
++      return FALSE;
++    }
++  return TRUE;
+ }
+ 
+ /* Returns the learned blobs of @template (oldest first); empty on any error. */
+@@ -159,11 +211,46 @@ static GPtrArray *
+ adapt_load (GVariant *template)
+ {
+   GPtrArray *out = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
+-  g_autofree char *path = adapt_path (template);
+-  g_autofree char *buf = NULL;
+-  gsize len = 0, off = 8;
+-  if (!g_file_get_contents (path, &buf, &len, NULL) || len < 8)
++  int dfd = adapt_open_dir (FALSE);
++  if (dfd < 0)
++    return out;
++  g_autofree char *name = adapt_filename (template);
++  int fd = openat (dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++  close (dfd);
++  if (fd < 0)
++    {
++      if (errno != ENOENT)
++        fp_dbg ("adaptive load openat('%s') rejected: %s", name, g_strerror (errno));
++      return out;
++    }
++  struct stat st;
++  if (fstat (fd, &st) != 0 || !adapt_file_stat_ok (&st, name) ||
++      st.st_size < 8 || st.st_size > 1024 * 1024)
++    {
++      close (fd);
++      return out;
++    }
++  gsize len = (gsize) st.st_size;
++  g_autofree guint8 *buf = g_malloc (len);
++  gsize got = 0;
++  while (got < len)
++    {
++      ssize_t r = read (fd, buf + got, len - got);
++      if (r < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          close (fd);
++          return out;
++        }
++      if (r == 0)
++        break;
++      got += (gsize) r;
++    }
++  close (fd);
++  if (got != len)
+     return out;
++
+   guint32 magic, count;
+   memcpy (&magic, buf, 4);
+   memcpy (&count, buf + 4, 4);
+@@ -171,16 +258,23 @@ adapt_load (GVariant *template)
+   count = GUINT32_FROM_LE (count);
+   if (magic != ADAPT_MAGIC || count > ADAPT_MAX)
+     return out;
++  gsize off = 8;
+   for (guint32 i = 0; i < count; i++)
+     {
+       guint32 n;
+       if (off + 4 > len)
+-        break;
++        {
++          g_ptr_array_set_size (out, 0);
++          return out;
++        }
+       memcpy (&n, buf + off, 4);
+       n = GUINT32_FROM_LE (n);
+       off += 4;
+       if (n == 0 || n > len - off)
+-        break;
++        {
++          g_ptr_array_set_size (out, 0);
++          return out;
++        }
+       g_ptr_array_add (out, g_bytes_new (buf + off, n));
+       off += n;
+     }
+@@ -190,7 +284,26 @@ adapt_load (GVariant *template)
+ static void
+ adapt_save (GVariant *template, GPtrArray *blobs)
+ {
+-  g_autofree char *path = adapt_path (template);
++  int dfd = adapt_open_dir (TRUE);
++  if (dfd < 0)
++    return;
++  g_autofree char *name = adapt_filename (template);
++  struct stat st;
++  if (fstatat (dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
++    {
++      if (!adapt_file_stat_ok (&st, name))
++        {
++          close (dfd);
++          return;
++        }
++    }
++  else if (errno != ENOENT)
++    {
++      fp_dbg ("adaptive save fstatat('%s') failed: %s", name, g_strerror (errno));
++      close (dfd);
++      return;
++    }
++
+   g_autoptr(GByteArray) out = g_byte_array_new ();
+   guint first = blobs->len > ADAPT_MAX ? blobs->len - ADAPT_MAX : 0;
+   guint32 v = GUINT32_TO_LE (ADAPT_MAGIC);
+@@ -205,11 +318,45 @@ adapt_save (GVariant *template, GPtrArray *blobs)
+       g_byte_array_append (out, (guint8 *) &v, 4);
+       g_byte_array_append (out, d, n);
+     }
+-  g_autoptr(GError) error = NULL;
+-  if (g_mkdir_with_parents (adapt_dir (), 0700) != 0 ||
+-      !g_file_set_contents_full (path, (const char *) out->data, out->len,
+-                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error))
+-    fp_warn ("adaptive store write failed: %s", error ? error->message : g_strerror (errno));
++
++  g_autofree char *tmp = g_strdup_printf (".%s.tmp.%ld.%u", name,
++                                          (long) getpid (), (unsigned) g_random_int ());
++  int fd = openat (dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++  if (fd < 0)
++    {
++      fp_dbg ("adaptive store temp open failed: %s", g_strerror (errno));
++      close (dfd);
++      return;
++    }
++  gsize written = 0;
++  while (written < out->len)
++    {
++      ssize_t w = write (fd, out->data + written, out->len - written);
++      if (w < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          fp_dbg ("adaptive store write failed: %s", g_strerror (errno));
++          close (fd);
++          unlinkat (dfd, tmp, 0);
++          close (dfd);
++          return;
++        }
++      written += (gsize) w;
++    }
++  if (fsync (fd) != 0 || close (fd) != 0)
++    {
++      fp_dbg ("adaptive store fsync/close failed: %s", g_strerror (errno));
++      unlinkat (dfd, tmp, 0);
++      close (dfd);
++      return;
++    }
++  if (renameat (dfd, tmp, dfd, name) != 0)
++    {
++      fp_dbg ("adaptive store rename failed: %s", g_strerror (errno));
++      unlinkat (dfd, tmp, 0);
++    }
++  close (dfd);
+ }
+ 
+ /* One enrolled print, decoded once per operation: the original samples and
+@@ -254,9 +401,14 @@ adapt_stamp (GVariant *template)
+ {
+   if (!adapt_enabled ())
+     return -2;
+-  g_autofree char *path = adapt_path (template);
+-  GStatBuf st;
+-  if (g_stat (path, &st) != 0)
++  int dfd = adapt_open_dir (FALSE);
++  if (dfd < 0)
++    return -1;
++  g_autofree char *name = adapt_filename (template);
++  struct stat st;
++  int rc = fstatat (dfd, name, &st, AT_SYMLINK_NOFOLLOW);
++  close (dfd);
++  if (rc != 0 || !adapt_file_stat_ok (&st, name))
+     return -1;
+   return ((gint64) st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec) ^ ((gint64) st.st_size << 40);
+ }
+diff --git a/tests/test-egis0570touch-driver.c b/tests/test-egis0570touch-driver.c
+index 54b1131a..a70f4215 100644
+--- a/tests/test-egis0570touch-driver.c
++++ b/tests/test-egis0570touch-driver.c
+@@ -4,6 +4,13 @@
+  */
+ #include "drivers/egis0570touch.c"
+ 
++static char *
++adapt_path (GVariant *template)
++{
++  g_autofree char *name = adapt_filename (template);
++  return g_strdup_printf ("%s/%s", adapt_dir (), name);
++}
++
+ static void fake_open (FpDevice *dev) { fpi_device_open_complete (dev, NULL); }
+ static void fake_close (FpDevice *dev) { fpi_device_close_complete (dev, NULL); }
+ static void fake_start (FpDevice *dev) { }
+@@ -217,6 +224,7 @@ adaptive_store (void)
+   /* A corrupt store must load as empty, not crash or half-load. */
+   g_autofree char *path = adapt_path (tmpl);
+   g_assert_true (g_file_set_contents (path, "EA01garbage", 11, NULL));
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+   g_autoptr(GPtrArray) corrupt = adapt_load (tmpl);
+   g_assert_cmpuint (corrupt->len, ==, 0);
+ 
+@@ -553,6 +561,128 @@ fail_closed_gallery (void)
+   g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, NULL));
+ }
+ 
++/* Adaptive side-store security hardening: reject symlink dir/file,
++ * group/world-writable dir/file, non-regular files, and wrong owner. */
++static void
++adaptive_hardening (void)
++{
++  g_autofree char *dir = g_dir_make_tmp ("egis-adapt-sec-XXXXXX", NULL);
++  g_assert_nonnull (dir);
++  g_assert_cmpint (g_chmod (dir, 0700), ==, 0);
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_setenv ("EGIS0570_ADAPT", "1", TRUE);
++
++  guint16 frame[FRAME_PIXELS], background[FRAME_PIXELS] = { 0 };
++  guint32 state = 77;
++  for (guint i = 0; i < FRAME_PIXELS; i++)
++    {
++      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++      frame[i] = state & 255;
++    }
++  g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_extract (frame, 1, background, TRUE);
++  g_autoptr(GBytes) blob = fpi_egis0570touch_features_serialise (f);
++  gsize size;
++  gconstpointer bytes = g_bytes_get_data (blob, &size);
++  GVariantBuilder builder;
++  g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
++  for (guint i = 0; i < ENROLL_STAGES; i++)
++    g_variant_builder_add_value (&builder, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, bytes, size, 1));
++  g_autoptr(GVariant) tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &builder));
++
++  g_autoptr(GPtrArray) one = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  g_ptr_array_add (one, g_bytes_ref (blob));
++  g_autoptr(GPtrArray) two = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  g_ptr_array_add (two, g_bytes_ref (blob));
++  g_ptr_array_add (two, g_bytes_ref (blob));
++
++  /* Baseline valid save/load. */
++  adapt_save (tmpl, one);
++  g_autofree char *path = adapt_path (tmpl);
++  g_autoptr(GPtrArray) loaded = adapt_load (tmpl);
++  g_assert_cmpuint (loaded->len, ==, 1);
++  g_assert_cmpint (adapt_stamp (tmpl), !=, -1);
++
++  /* World-writable and group-writable file must be rejected on load and save. */
++  g_assert_cmpint (g_chmod (path, 0666), ==, 0);
++  g_autoptr(GPtrArray) ww = adapt_load (tmpl);
++  g_assert_cmpuint (ww->len, ==, 0);
++  g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
++  g_autoptr(GPtrArray) after_ww = adapt_load (tmpl);
++  g_assert_cmpuint (after_ww->len, ==, 1); /* save refused to overwrite */
++
++  g_assert_cmpint (g_chmod (path, 0620), ==, 0);
++  g_autoptr(GPtrArray) gw = adapt_load (tmpl);
++  g_assert_cmpuint (gw->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
++  g_autoptr(GPtrArray) after_gw = adapt_load (tmpl);
++  g_assert_cmpuint (after_gw->len, ==, 1);
++
++  /* World-writable and group-writable dir must be rejected on load and save. */
++  g_assert_cmpint (g_chmod (dir, 0777), ==, 0);
++  g_autoptr(GPtrArray) wwd = adapt_load (tmpl);
++  g_assert_cmpuint (wwd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (dir, 0770), ==, 0);
++  g_autoptr(GPtrArray) gwd = adapt_load (tmpl);
++  g_assert_cmpuint (gwd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (dir, 0700), ==, 0);
++  g_autoptr(GPtrArray) after_dir = adapt_load (tmpl);
++  g_assert_cmpuint (after_dir->len, ==, 1);
++
++  /* Symlink file must not be followed on load or overwritten on save. */
++  g_autofree char *target = g_build_filename (dir, "real-target.bin", NULL);
++  g_assert_cmpint (g_rename (path, target), ==, 0);
++  g_assert_cmpint (symlink (target, path), ==, 0);
++  g_autoptr(GPtrArray) symf = adapt_load (tmpl);
++  g_assert_cmpuint (symf->len, ==, 0);
++  g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++  adapt_save (tmpl, two);
++  struct stat lst;
++  g_assert_cmpint (lstat (path, &lst), ==, 0);
++  g_assert_true (S_ISLNK (lst.st_mode));
++  g_unlink (path);
++  g_unlink (target);
++
++  /* Non-regular file (subdirectory) at target path must fail closed. */
++  g_assert_cmpint (g_mkdir (path, 0700), ==, 0);
++  g_autoptr(GPtrArray) subf = adapt_load (tmpl);
++  g_assert_cmpuint (subf->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_rmdir (path), ==, 0);
++
++  /* Symlink directory must be rejected on load and save. */
++  g_autofree char *symdir = g_strdup_printf ("%s-link", dir);
++  g_assert_cmpint (symlink (dir, symdir), ==, 0);
++  adapt_save (tmpl, one);
++  g_setenv ("EGIS0570_ADAPT_DIR", symdir, TRUE);
++  g_autoptr(GPtrArray) sd = adapt_load (tmpl);
++  g_assert_cmpuint (sd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_unlink (symdir);
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_autoptr(GPtrArray) after_sd = adapt_load (tmpl);
++  g_assert_cmpuint (after_sd->len, ==, 1);
++
++  /* Directory owned by a different UID (root) when running unprivileged. */
++  if (geteuid () != 0)
++    {
++      g_setenv ("EGIS0570_ADAPT_DIR", "/usr", TRUE);
++      g_autoptr(GPtrArray) ro = adapt_load (tmpl);
++      g_assert_cmpuint (ro->len, ==, 0);
++      g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++      adapt_save (tmpl, one);
++    }
++
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_unlink (path);
++  g_rmdir (dir);
++  g_setenv ("EGIS0570_ADAPT", "0", TRUE);
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -567,6 +697,7 @@ main (int argc, char **argv)
+   g_setenv ("EGIS0570_ADAPT", "0", TRUE);
+   g_unsetenv ("EGIS0570_DUMP_DIR");
+   g_test_add_func ("/egis0570touch/adaptive-store", adaptive_store);
++  g_test_add_func ("/egis0570touch/adaptive-hardening", adaptive_hardening);
+   g_test_add_func ("/egis0570touch/gallery-cache", gallery_cache);
+   g_test_add_data_func ("/egis0570touch/held-at-start-verify", GINT_TO_POINTER (FPI_DEVICE_ACTION_VERIFY), held_at_start);
+   g_test_add_data_func ("/egis0570touch/held-at-start-enroll", GINT_TO_POINTER (FPI_DEVICE_ACTION_ENROLL), held_at_start);
+-- 
+2.53.0
+

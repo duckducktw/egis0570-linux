@@ -33,10 +33,10 @@ index 0ff607d..19836c2 100644
  };
 diff --git a/libfprint/drivers/egis0570touch-match.cpp b/libfprint/drivers/egis0570touch-match.cpp
 new file mode 100644
-index 0000000..fa4bdc1
+index 0000000..62ce14b
 --- /dev/null
 +++ b/libfprint/drivers/egis0570touch-match.cpp
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,701 @@
 +/*
 + * High-pass NCC matching for the EgisTec 1c7a:0570 touch sensor.
 + * Copyright (C) 2026 Michael Brunner
@@ -101,6 +101,14 @@ index 0000000..fa4bdc1
 + * the suspect B_other/1 press) motivate the 0.50 threshold below. */
 +constexpr double kAngles[] = { -15, -10, -5, 0, 5, 10, 15 };
 +constexpr double kMinOverlap = 0.5;
++/* Peak-to-Sidelobe Ratio (PSR) gating: periodic parallel-ridge coincidences
++ * between unrelated fingers produce high-variance correlation surfaces
++ * (typical PSR 3.8..5.4), while genuine matches peak sharply (PSR >= 7).
++ * Scaling by min(kPsrMaxGain, psr / kPsrRef) and clamping to 1.0 attenuates
++ * low-PSR washboard peaks without changing the v3 template format or 0.49
++ * default threshold. */
++constexpr double kPsrRef = 7.0;
++constexpr double kPsrMaxGain = 1.15;
 +
 +constexpr uint32_t kBlobMagic = 0x45543032; /* bytes spell "ET02" */
 +constexpr uint16_t kBlobVersion = 3; /* v3: local contrast normalisation */
@@ -244,6 +252,8 @@ index 0000000..fa4bdc1
 +
 +  cv::Mat half;
 +  cv::resize (z, half, cv::Size (), kDownscale, kDownscale, cv::INTER_LINEAR);
++  if (half.empty () || !cv::checkRange (half, true))
++    return cv::Mat ();
 +  return half;
 +}
 +
@@ -464,6 +474,9 @@ index 0000000..fa4bdc1
 +    return 0.0;
 +  const Geometry &geo = geometry (a.h, a.w);
 +  double best = -1.0;
++  double sum_v = 0.0;
++  double sum_v2 = 0.0;
++  size_t count = 0;
 +  for (size_t ri = 0; ri < geo.rot.size (); ri++)
 +    {
 +      const RotationGeom &r = geo.rot[ri];
@@ -474,12 +487,29 @@ index 0000000..fa4bdc1
 +      for (size_t k = 0; k < r.idx.size (); k++)
 +        {
 +          const double cov = pab[r.idx[k]] - Sa[k] * Sb[k] * r.inv_cnt[k];
-+          const double v = cov / std::sqrt (va[k] * vb[k] + 1e-9);
-+          if (v > best)
-+            best = v;
++          const double denom = std::sqrt (va[k] * vb[k] + 1e-9);
++          if (!std::isfinite (denom) || denom <= 0.0)
++            continue;
++          const double v = cov / denom;
++          if (std::isfinite (v))
++            {
++              sum_v += v;
++              sum_v2 += v * v;
++              count++;
++              if (v > best)
++                best = v;
++            }
 +        }
 +    }
-+  return best;
++  if (count == 0 || !std::isfinite (best))
++    return 0.0;
++  if (best <= 0.0)
++    return best;
++  const double mean = sum_v / static_cast<double> (count);
++  const double var = std::max (sum_v2 / static_cast<double> (count) - mean * mean, 0.0);
++  const double psr = std::max ((best - mean) / (std::sqrt (var) + 1e-9), 0.0);
++  const double gain = std::min (kPsrMaxGain, psr / kPsrRef);
++  return std::min (1.0, best * gain);
 +}
 +
 +} /* namespace */
@@ -639,7 +669,8 @@ index 0000000..fa4bdc1
 +    return nullptr;
 +  if (width == 0 || height == 0 || width > 4096 || height > 4096)
 +    return nullptr;
-+  if (!std::isfinite (resize_scale) || !std::isfinite (quant_scale) || quant_scale <= 0)
++  if (!std::isfinite (resize_scale) || resize_scale <= 0.0f ||
++      !std::isfinite (quant_scale) || quant_scale < 1e-6f)
 +    return nullptr;
 +
 +  const size_t pixels = static_cast<size_t> (width) * height;
@@ -656,7 +687,10 @@ index 0000000..fa4bdc1
 +      float *row = features->image.ptr<float> (y);
 +      for (int x = 0; x < width; x++)
 +        {
-+          row[x] = static_cast<float> (read_i16_le (buffer + offset)) / quant_scale;
++          const float val = static_cast<float> (read_i16_le (buffer + offset)) / quant_scale;
++          if (!std::isfinite (val))
++            return nullptr;
++          row[x] = val;
 +          offset += sizeof (int16_t);
 +        }
 +    }
@@ -675,6 +709,8 @@ index 0000000..fa4bdc1
 +  if (probe == nullptr || gallery == nullptr)
 +    return 0.0;
 +  if (probe->image.empty () || gallery->image.empty ())
++    return 0.0;
++  if (probe->image.type () != CV_32F || gallery->image.type () != CV_32F)
 +    return 0.0;
 +  if (probe->image.rows != gallery->image.rows || probe->image.cols != gallery->image.cols)
 +    return 0.0;
@@ -951,10 +987,10 @@ index 0000000..829b256
 +#endif
 diff --git a/libfprint/drivers/egis0570touch.c b/libfprint/drivers/egis0570touch.c
 new file mode 100644
-index 0000000..14405ed
+index 0000000..40089e0
 --- /dev/null
 +++ b/libfprint/drivers/egis0570touch.c
-@@ -0,0 +1,980 @@
+@@ -0,0 +1,1151 @@
 +/*
 + * Egis 0570 press driver. LGPL-2.1-or-later.
 + * USB protocol and initialization derived from the existing egis0570 driver
@@ -965,8 +1001,11 @@ index 0000000..14405ed
 +#include "egis0570touch-proto.h"
 +#include "egis0570touch-match.h"
 +#include <errno.h>
++#include <fcntl.h>
 +#include <math.h>
 +#include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
 +#include <glib/gstdio.h>
 +
 +#define FRAME_PIXELS (EGIS0570_IMGWIDTH * EGIS0570_IMGHEIGHT)
@@ -1028,9 +1067,18 @@ index 0000000..14405ed
 +  if (override && *override)
 +    {
 +      char *end = NULL;
++      errno = 0;
 +      double value = g_ascii_strtod (override, &end);
-+      if (end != override && isfinite (value))
-+        return value;
++      if (end != override)
++        {
++          while (g_ascii_isspace (*end))
++            end++;
++          if (errno == 0 && *end == '\0' &&
++              isfinite (value) && value > 0.0 && value <= 1.0)
++            return value;
++        }
++      fp_dbg ("ignoring invalid EGIS0570_NCC_THRESHOLD='%s'; using %.2f",
++              override, MATCH_THRESHOLD_DEFAULT);
 +    }
 +  return MATCH_THRESHOLD_DEFAULT;
 +}
@@ -1094,12 +1142,61 @@ index 0000000..14405ed
 +}
 +
 +static char *
-+adapt_path (GVariant *template)
++adapt_filename (GVariant *template)
 +{
 +  g_autofree char *sum = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
 +                                                      g_variant_get_data (template),
 +                                                      g_variant_get_size (template));
-+  return g_strdup_printf ("%s/%s.bin", adapt_dir (), sum);
++  return g_strdup_printf ("%s.bin", sum);
++}
++
++/* Open the adaptive side-store directory without following symlinks and verify
++ * it is a directory owned by our effective UID and not group/world writable.
++ * Returns a directory fd (>= 0) or -1 (fail-closed) on any violation. */
++static int
++adapt_open_dir (gboolean create)
++{
++  const char *dir = adapt_dir ();
++  struct stat st;
++  if (create && lstat (dir, &st) != 0 && errno == ENOENT)
++    {
++      if (g_mkdir_with_parents (dir, 0700) != 0)
++        {
++          fp_dbg ("adaptive dir '%s' mkdir failed: %s", dir, g_strerror (errno));
++          return -1;
++        }
++    }
++  int dfd = open (dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++  if (dfd < 0)
++    {
++      if (create || errno != ENOENT)
++        fp_dbg ("adaptive dir '%s' rejected on open: %s", dir, g_strerror (errno));
++      return -1;
++    }
++  if (fstat (dfd, &st) != 0 || !S_ISDIR (st.st_mode) ||
++      st.st_uid != geteuid () || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
++    {
++      fp_dbg ("adaptive dir '%s' failed security check (uid=%u euid=%u mode=%04o)",
++              dir, (unsigned) st.st_uid, (unsigned) geteuid (),
++              (unsigned) (st.st_mode & 07777));
++      close (dfd);
++      return -1;
++    }
++  return dfd;
++}
++
++static gboolean
++adapt_file_stat_ok (const struct stat *st, const char *name)
++{
++  if (!S_ISREG (st->st_mode) || st->st_uid != geteuid () ||
++      (st->st_mode & (S_IWGRP | S_IWOTH)) != 0)
++    {
++      fp_dbg ("adaptive file '%s' failed security check (uid=%u euid=%u mode=%04o)",
++              name, (unsigned) st->st_uid, (unsigned) geteuid (),
++              (unsigned) (st->st_mode & 07777));
++      return FALSE;
++    }
++  return TRUE;
 +}
 +
 +/* Returns the learned blobs of @template (oldest first); empty on any error. */
@@ -1107,11 +1204,46 @@ index 0000000..14405ed
 +adapt_load (GVariant *template)
 +{
 +  GPtrArray *out = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
-+  g_autofree char *path = adapt_path (template);
-+  g_autofree char *buf = NULL;
-+  gsize len = 0, off = 8;
-+  if (!g_file_get_contents (path, &buf, &len, NULL) || len < 8)
++  int dfd = adapt_open_dir (FALSE);
++  if (dfd < 0)
 +    return out;
++  g_autofree char *name = adapt_filename (template);
++  int fd = openat (dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++  close (dfd);
++  if (fd < 0)
++    {
++      if (errno != ENOENT)
++        fp_dbg ("adaptive load openat('%s') rejected: %s", name, g_strerror (errno));
++      return out;
++    }
++  struct stat st;
++  if (fstat (fd, &st) != 0 || !adapt_file_stat_ok (&st, name) ||
++      st.st_size < 8 || st.st_size > 1024 * 1024)
++    {
++      close (fd);
++      return out;
++    }
++  gsize len = (gsize) st.st_size;
++  g_autofree guint8 *buf = g_malloc (len);
++  gsize got = 0;
++  while (got < len)
++    {
++      ssize_t r = read (fd, buf + got, len - got);
++      if (r < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          close (fd);
++          return out;
++        }
++      if (r == 0)
++        break;
++      got += (gsize) r;
++    }
++  close (fd);
++  if (got != len)
++    return out;
++
 +  guint32 magic, count;
 +  memcpy (&magic, buf, 4);
 +  memcpy (&count, buf + 4, 4);
@@ -1119,16 +1251,23 @@ index 0000000..14405ed
 +  count = GUINT32_FROM_LE (count);
 +  if (magic != ADAPT_MAGIC || count > ADAPT_MAX)
 +    return out;
++  gsize off = 8;
 +  for (guint32 i = 0; i < count; i++)
 +    {
 +      guint32 n;
 +      if (off + 4 > len)
-+        break;
++        {
++          g_ptr_array_set_size (out, 0);
++          return out;
++        }
 +      memcpy (&n, buf + off, 4);
 +      n = GUINT32_FROM_LE (n);
 +      off += 4;
 +      if (n == 0 || n > len - off)
-+        break;
++        {
++          g_ptr_array_set_size (out, 0);
++          return out;
++        }
 +      g_ptr_array_add (out, g_bytes_new (buf + off, n));
 +      off += n;
 +    }
@@ -1138,7 +1277,26 @@ index 0000000..14405ed
 +static void
 +adapt_save (GVariant *template, GPtrArray *blobs)
 +{
-+  g_autofree char *path = adapt_path (template);
++  int dfd = adapt_open_dir (TRUE);
++  if (dfd < 0)
++    return;
++  g_autofree char *name = adapt_filename (template);
++  struct stat st;
++  if (fstatat (dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
++    {
++      if (!adapt_file_stat_ok (&st, name))
++        {
++          close (dfd);
++          return;
++        }
++    }
++  else if (errno != ENOENT)
++    {
++      fp_dbg ("adaptive save fstatat('%s') failed: %s", name, g_strerror (errno));
++      close (dfd);
++      return;
++    }
++
 +  g_autoptr(GByteArray) out = g_byte_array_new ();
 +  guint first = blobs->len > ADAPT_MAX ? blobs->len - ADAPT_MAX : 0;
 +  guint32 v = GUINT32_TO_LE (ADAPT_MAGIC);
@@ -1153,11 +1311,45 @@ index 0000000..14405ed
 +      g_byte_array_append (out, (guint8 *) &v, 4);
 +      g_byte_array_append (out, d, n);
 +    }
-+  g_autoptr(GError) error = NULL;
-+  if (g_mkdir_with_parents (adapt_dir (), 0700) != 0 ||
-+      !g_file_set_contents_full (path, (const char *) out->data, out->len,
-+                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error))
-+    fp_warn ("adaptive store write failed: %s", error ? error->message : g_strerror (errno));
++
++  g_autofree char *tmp = g_strdup_printf (".%s.tmp.%ld.%u", name,
++                                          (long) getpid (), (unsigned) g_random_int ());
++  int fd = openat (dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++  if (fd < 0)
++    {
++      fp_dbg ("adaptive store temp open failed: %s", g_strerror (errno));
++      close (dfd);
++      return;
++    }
++  gsize written = 0;
++  while (written < out->len)
++    {
++      ssize_t w = write (fd, out->data + written, out->len - written);
++      if (w < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          fp_dbg ("adaptive store write failed: %s", g_strerror (errno));
++          close (fd);
++          unlinkat (dfd, tmp, 0);
++          close (dfd);
++          return;
++        }
++      written += (gsize) w;
++    }
++  if (fsync (fd) != 0 || close (fd) != 0)
++    {
++      fp_dbg ("adaptive store fsync/close failed: %s", g_strerror (errno));
++      unlinkat (dfd, tmp, 0);
++      close (dfd);
++      return;
++    }
++  if (renameat (dfd, tmp, dfd, name) != 0)
++    {
++      fp_dbg ("adaptive store rename failed: %s", g_strerror (errno));
++      unlinkat (dfd, tmp, 0);
++    }
++  close (dfd);
 +}
 +
 +/* One enrolled print, decoded once per operation: the original samples and
@@ -1202,9 +1394,14 @@ index 0000000..14405ed
 +{
 +  if (!adapt_enabled ())
 +    return -2;
-+  g_autofree char *path = adapt_path (template);
-+  GStatBuf st;
-+  if (g_stat (path, &st) != 0)
++  int dfd = adapt_open_dir (FALSE);
++  if (dfd < 0)
++    return -1;
++  g_autofree char *name = adapt_filename (template);
++  struct stat st;
++  int rc = fstatat (dfd, name, &st, AT_SYMLINK_NOFOLLOW);
++  close (dfd);
++  if (rc != 0 || !adapt_file_stat_ok (&st, name))
 +    return -1;
 +  return ((gint64) st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec) ^ ((gint64) st.st_size << 40);
 +}
@@ -1240,6 +1437,11 @@ index 0000000..14405ed
 +      Egis0570TouchFeatures *f = fpi_egis0570touch_features_deserialise (blob);
 +      if (f)
 +        g_ptr_array_add (g->original, f);
++    }
++  if (g->original->len == 0)
++    {
++      gallery_free (g);
++      return NULL;
 +    }
 +  if (adapt_enabled ())
 +    {
@@ -1299,7 +1501,9 @@ index 0000000..14405ed
 +    {
 +      if (g_cancellable_is_cancelled (cancellable))
 +        break;
-+      best = MAX (best, fpi_egis0570touch_features_compare (probe, g_ptr_array_index (set, i)));
++      double s = fpi_egis0570touch_features_compare (probe, g_ptr_array_index (set, i));
++      if (isfinite (s) && s > best)
++        best = s;
 +    }
 +  return best;
 +}
@@ -1348,6 +1552,8 @@ index 0000000..14405ed
 +             double *best_io, double *best_orig, guint *best_frame)
 +{
 +  double best = *best_io;
++  if (!g || !g->original || g->original->len == 0)
++    return best;
 +  for (guint f = from; f < to && f < probes->len; f++)
 +    {
 +      Egis0570TouchFeatures *probe = g_ptr_array_index (probes, f);
@@ -1410,7 +1616,7 @@ index 0000000..14405ed
 +  MatchData *data = task_data;
 +  gint winner = -1;
 +  double threshold = match_threshold ();
-+  double best = threshold - 1e-9;
++  double best = -1.0;
 +  gint64 t0 = g_get_monotonic_time ();
 +
 +  /* The USB state machine is paused until this task finishes. */
@@ -1505,7 +1711,8 @@ index 0000000..14405ed
 +                     threshold, TRUE, cancellable, &sc[i], &orig[i], &frame[i]);
 +        fp_info ("pass %u print %u: score %.3f (original-only %.3f, frame %u, %u learned, threshold %.3f)",
 +                 pass + 1, i, sc[i], orig[i], probe_slot[frame[i]], gal[i]->learned->len, threshold);
-+        if (sc[i] > best)
++        if (isfinite (sc[i]) && sc[i] > 0.0 && sc[i] >= threshold &&
++            (winner < 0 || sc[i] > best))
 +          {
 +            best = sc[i];
 +            winner = i;
@@ -2040,15 +2247,22 @@ index 527a795..89c5866 100644
 +endif
 diff --git a/tests/test-egis0570touch-driver.c b/tests/test-egis0570touch-driver.c
 new file mode 100644
-index 0000000..c418052
+index 0000000..a70f421
 --- /dev/null
 +++ b/tests/test-egis0570touch-driver.c
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,711 @@
 +/* Synthetic capture/worker tests, not biometric accuracy tests. LGPL-2.1-or-later.
 + * Include the driver to exercise its private state without exporting test APIs.
 + * USB entry points are replaced; no physical reader or fingerprint data is used.
 + */
 +#include "drivers/egis0570touch.c"
++
++static char *
++adapt_path (GVariant *template)
++{
++  g_autofree char *name = adapt_filename (template);
++  return g_strdup_printf ("%s/%s", adapt_dir (), name);
++}
 +
 +static void fake_open (FpDevice *dev) { fpi_device_open_complete (dev, NULL); }
 +static void fake_close (FpDevice *dev) { fpi_device_close_complete (dev, NULL); }
@@ -2263,6 +2477,7 @@ index 0000000..c418052
 +  /* A corrupt store must load as empty, not crash or half-load. */
 +  g_autofree char *path = adapt_path (tmpl);
 +  g_assert_true (g_file_set_contents (path, "EA01garbage", 11, NULL));
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
 +  g_autoptr(GPtrArray) corrupt = adapt_load (tmpl);
 +  g_assert_cmpuint (corrupt->len, ==, 0);
 +
@@ -2472,18 +2687,270 @@ index 0000000..c418052
 +  stop_verify (self, print, &done);
 +}
 +
++/* EGIS0570_NCC_THRESHOLD validation: accept (0, 1] with optional whitespace;
++ * reject NaN, Inf, <= 0, > 1, overflow/underflow, and trailing garbage. */
++static void
++threshold_validation (void)
++{
++  const char *bad[] = {
++    "", "   ", "NaN", "nan", "-nan", "inf", "Infinity", "-inf",
++    "-0.1", "-1.0", "0", "0.0", "-0.0", "1.0001", "2.0", "1e500", "1e-500",
++    "0.5abc", "abc", "0,5", "0.49 0.50", NULL
++  };
++  for (guint i = 0; bad[i] != NULL; i++)
++    {
++      g_setenv ("EGIS0570_NCC_THRESHOLD", bad[i], TRUE);
++      g_assert_cmpfloat_with_epsilon (match_threshold (), MATCH_THRESHOLD_DEFAULT, 1e-12);
++    }
++
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "0.55", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.55, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "  0.62  ", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.62, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "0.001", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.001, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "1.0", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 1.0, 1e-12);
++  g_unsetenv ("EGIS0570_NCC_THRESHOLD");
++  g_assert_cmpfloat_with_epsilon (match_threshold (), MATCH_THRESHOLD_DEFAULT, 1e-12);
++}
++
++/* Fail-closed matching: empty template list, corrupt/invalid templates,
++ * mismatched-dimension templates, and all-zero blobs must never accept. */
++static void
++fail_closed_gallery (void)
++{
++  g_autoptr(FpDeviceEgis0570Touch) self = new_device ();
++  guint32 state = 987654321;
++  for (guint i = 0; i < FRAME_PIXELS; i++)
++    {
++      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++      self->frames[i] = state & 255;
++    }
++  for (guint i = 1; i < AUTH_FRAMES; i++)
++    memcpy (self->frames + i * FRAME_PIXELS, self->frames, FRAME_PIXELS * sizeof (*self->frames));
++  self->frame_count = AUTH_FRAMES;
++
++  /* 1) Empty gallery list -> reject (-1). */
++  {
++    g_autoptr(GAsyncResult) result = NULL;
++    g_autoptr(GTask) task = g_task_new (self, NULL, worker_done, &result);
++    MatchData *data = g_new0 (MatchData, 1);
++    data->action = FPI_DEVICE_ACTION_IDENTIFY;
++    data->templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
++    g_task_set_task_data (task, data, (GDestroyNotify) match_data_free);
++    g_task_run_in_thread (task, match_frames);
++    while (!result)
++      g_main_context_iteration (NULL, TRUE);
++    g_autoptr(GError) error = NULL;
++    g_assert_cmpint (g_task_propagate_int (G_TASK (result), &error), ==, -1);
++    g_assert_no_error (error);
++  }
++
++  /* 2) Template with 20 invalid blobs -> gallery_load() returns NULL even if
++   * adaptive side-store is enabled, and match_frames rejects. */
++  {
++    const guint8 junk[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
++    GVariantBuilder builder;
++    g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&builder, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, junk, sizeof (junk), 1));
++    g_autoptr(GVariant) bad_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &builder));
++    g_assert_null (gallery_load (bad_tmpl));
++
++    /* 3) Mismatched-size valid v3 blobs (10x10) and all-zero 54x25 v3 blobs
++     * must score 0.0 and fail closed. */
++    const guint16 mw = 10, mh = 10;
++    gsize msz = 20 + mw * mh * 2;
++    g_autofree guint8 *mblob = g_malloc0 (msz);
++    guint32 magic = GUINT32_TO_LE (0x45543032u);
++    guint16 ver = GUINT16_TO_LE (3);
++    guint16 wle = GUINT16_TO_LE (mw), hle = GUINT16_TO_LE (mh);
++    float sc = 0.5f, q = 1000.0f;
++    memcpy (mblob + 0, &magic, 4);
++    memcpy (mblob + 4, &ver, 2);
++    memcpy (mblob + 6, &wle, 2);
++    memcpy (mblob + 8, &hle, 2);
++    memcpy (mblob + 12, &sc, 4);
++    memcpy (mblob + 16, &q, 4);
++    GVariantBuilder mb;
++    g_variant_builder_init (&mb, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&mb, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, mblob, msz, 1));
++    g_autoptr(GVariant) mis_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &mb));
++
++    const guint16 zw = 54, zh = 25;
++    gsize zsz = 20 + zw * zh * 2;
++    g_autofree guint8 *zblob = g_malloc0 (zsz);
++    wle = GUINT16_TO_LE (zw); hle = GUINT16_TO_LE (zh);
++    memcpy (zblob + 0, &magic, 4);
++    memcpy (zblob + 4, &ver, 2);
++    memcpy (zblob + 6, &wle, 2);
++    memcpy (zblob + 8, &hle, 2);
++    memcpy (zblob + 12, &sc, 4);
++    memcpy (zblob + 16, &q, 4);
++    GVariantBuilder zb;
++    g_variant_builder_init (&zb, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&zb, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, zblob, zsz, 1));
++    g_autoptr(GVariant) zero_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &zb));
++
++    g_autoptr(GAsyncResult) result = NULL;
++    g_autoptr(GTask) task = g_task_new (self, NULL, worker_done, &result);
++    MatchData *data = g_new0 (MatchData, 1);
++    data->action = FPI_DEVICE_ACTION_IDENTIFY;
++    data->templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
++    g_ptr_array_add (data->templates, g_variant_ref (bad_tmpl));
++    g_ptr_array_add (data->templates, g_variant_ref (mis_tmpl));
++    g_ptr_array_add (data->templates, g_variant_ref (zero_tmpl));
++    g_task_set_task_data (task, data, (GDestroyNotify) match_data_free);
++    g_task_run_in_thread (task, match_frames);
++    while (!result)
++      g_main_context_iteration (NULL, TRUE);
++    g_autoptr(GError) error = NULL;
++    g_assert_cmpint (g_task_propagate_int (G_TASK (result), &error), ==, -1);
++    g_assert_no_error (error);
++  }
++  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, NULL));
++}
++
++/* Adaptive side-store security hardening: reject symlink dir/file,
++ * group/world-writable dir/file, non-regular files, and wrong owner. */
++static void
++adaptive_hardening (void)
++{
++  g_autofree char *dir = g_dir_make_tmp ("egis-adapt-sec-XXXXXX", NULL);
++  g_assert_nonnull (dir);
++  g_assert_cmpint (g_chmod (dir, 0700), ==, 0);
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_setenv ("EGIS0570_ADAPT", "1", TRUE);
++
++  guint16 frame[FRAME_PIXELS], background[FRAME_PIXELS] = { 0 };
++  guint32 state = 77;
++  for (guint i = 0; i < FRAME_PIXELS; i++)
++    {
++      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++      frame[i] = state & 255;
++    }
++  g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_extract (frame, 1, background, TRUE);
++  g_autoptr(GBytes) blob = fpi_egis0570touch_features_serialise (f);
++  gsize size;
++  gconstpointer bytes = g_bytes_get_data (blob, &size);
++  GVariantBuilder builder;
++  g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
++  for (guint i = 0; i < ENROLL_STAGES; i++)
++    g_variant_builder_add_value (&builder, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, bytes, size, 1));
++  g_autoptr(GVariant) tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &builder));
++
++  g_autoptr(GPtrArray) one = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  g_ptr_array_add (one, g_bytes_ref (blob));
++  g_autoptr(GPtrArray) two = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  g_ptr_array_add (two, g_bytes_ref (blob));
++  g_ptr_array_add (two, g_bytes_ref (blob));
++
++  /* Baseline valid save/load. */
++  adapt_save (tmpl, one);
++  g_autofree char *path = adapt_path (tmpl);
++  g_autoptr(GPtrArray) loaded = adapt_load (tmpl);
++  g_assert_cmpuint (loaded->len, ==, 1);
++  g_assert_cmpint (adapt_stamp (tmpl), !=, -1);
++
++  /* World-writable and group-writable file must be rejected on load and save. */
++  g_assert_cmpint (g_chmod (path, 0666), ==, 0);
++  g_autoptr(GPtrArray) ww = adapt_load (tmpl);
++  g_assert_cmpuint (ww->len, ==, 0);
++  g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
++  g_autoptr(GPtrArray) after_ww = adapt_load (tmpl);
++  g_assert_cmpuint (after_ww->len, ==, 1); /* save refused to overwrite */
++
++  g_assert_cmpint (g_chmod (path, 0620), ==, 0);
++  g_autoptr(GPtrArray) gw = adapt_load (tmpl);
++  g_assert_cmpuint (gw->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
++  g_autoptr(GPtrArray) after_gw = adapt_load (tmpl);
++  g_assert_cmpuint (after_gw->len, ==, 1);
++
++  /* World-writable and group-writable dir must be rejected on load and save. */
++  g_assert_cmpint (g_chmod (dir, 0777), ==, 0);
++  g_autoptr(GPtrArray) wwd = adapt_load (tmpl);
++  g_assert_cmpuint (wwd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (dir, 0770), ==, 0);
++  g_autoptr(GPtrArray) gwd = adapt_load (tmpl);
++  g_assert_cmpuint (gwd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_chmod (dir, 0700), ==, 0);
++  g_autoptr(GPtrArray) after_dir = adapt_load (tmpl);
++  g_assert_cmpuint (after_dir->len, ==, 1);
++
++  /* Symlink file must not be followed on load or overwritten on save. */
++  g_autofree char *target = g_build_filename (dir, "real-target.bin", NULL);
++  g_assert_cmpint (g_rename (path, target), ==, 0);
++  g_assert_cmpint (symlink (target, path), ==, 0);
++  g_autoptr(GPtrArray) symf = adapt_load (tmpl);
++  g_assert_cmpuint (symf->len, ==, 0);
++  g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++  adapt_save (tmpl, two);
++  struct stat lst;
++  g_assert_cmpint (lstat (path, &lst), ==, 0);
++  g_assert_true (S_ISLNK (lst.st_mode));
++  g_unlink (path);
++  g_unlink (target);
++
++  /* Non-regular file (subdirectory) at target path must fail closed. */
++  g_assert_cmpint (g_mkdir (path, 0700), ==, 0);
++  g_autoptr(GPtrArray) subf = adapt_load (tmpl);
++  g_assert_cmpuint (subf->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_assert_cmpint (g_rmdir (path), ==, 0);
++
++  /* Symlink directory must be rejected on load and save. */
++  g_autofree char *symdir = g_strdup_printf ("%s-link", dir);
++  g_assert_cmpint (symlink (dir, symdir), ==, 0);
++  adapt_save (tmpl, one);
++  g_setenv ("EGIS0570_ADAPT_DIR", symdir, TRUE);
++  g_autoptr(GPtrArray) sd = adapt_load (tmpl);
++  g_assert_cmpuint (sd->len, ==, 0);
++  adapt_save (tmpl, two);
++  g_unlink (symdir);
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_autoptr(GPtrArray) after_sd = adapt_load (tmpl);
++  g_assert_cmpuint (after_sd->len, ==, 1);
++
++  /* Directory owned by a different UID (root) when running unprivileged. */
++  if (geteuid () != 0)
++    {
++      g_setenv ("EGIS0570_ADAPT_DIR", "/usr", TRUE);
++      g_autoptr(GPtrArray) ro = adapt_load (tmpl);
++      g_assert_cmpuint (ro->len, ==, 0);
++      g_assert_cmpint (adapt_stamp (tmpl), ==, -1);
++      adapt_save (tmpl, one);
++    }
++
++  g_setenv ("EGIS0570_ADAPT_DIR", dir, TRUE);
++  g_unlink (path);
++  g_rmdir (dir);
++  g_setenv ("EGIS0570_ADAPT", "0", TRUE);
++}
++
 +int
 +main (int argc, char **argv)
 +{
 +  g_test_init (&argc, &argv, NULL);
 +  g_test_add_func ("/egis0570touch/defaults", defaults);
++  g_test_add_func ("/egis0570touch/threshold-validation", threshold_validation);
 +  g_test_add_func ("/egis0570touch/learned-margin", learned_margin);
++  g_test_add_func ("/egis0570touch/fail-closed-gallery", fail_closed_gallery);
 +  g_test_add_func ("/egis0570touch/recalibrate-bad-reference", recalibrate_after_bad_reference);
 +  g_test_add_func ("/egis0570touch/no-recalibrate-on-noise", no_recalibrate_on_noise);
 +  /* Tests must never read or write the real adaptive store. */
 +  g_setenv ("EGIS0570_ADAPT", "0", TRUE);
 +  g_unsetenv ("EGIS0570_DUMP_DIR");
 +  g_test_add_func ("/egis0570touch/adaptive-store", adaptive_store);
++  g_test_add_func ("/egis0570touch/adaptive-hardening", adaptive_hardening);
 +  g_test_add_func ("/egis0570touch/gallery-cache", gallery_cache);
 +  g_test_add_data_func ("/egis0570touch/held-at-start-verify", GINT_TO_POINTER (FPI_DEVICE_ACTION_VERIFY), held_at_start);
 +  g_test_add_data_func ("/egis0570touch/held-at-start-enroll", GINT_TO_POINTER (FPI_DEVICE_ACTION_ENROLL), held_at_start);
@@ -2497,10 +2964,10 @@ index 0000000..c418052
 +}
 diff --git a/tests/test-egis0570touch.cpp b/tests/test-egis0570touch.cpp
 new file mode 100644
-index 0000000..6c7a7ab
+index 0000000..3c4854d
 --- /dev/null
 +++ b/tests/test-egis0570touch.cpp
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,391 @@
 +/* Tests of storage and failure handling, not biometric accuracy.
 + * See tests/egis0570touch-replay.cpp for accuracy against real captures.
 + * LGPL-2.1-or-later. */
@@ -2509,6 +2976,7 @@ index 0000000..6c7a7ab
 +#include <cmath>
 +#include <cstring>
 +#include <algorithm>
++#include <limits>
 +
 +namespace {
 +
@@ -2700,6 +3168,183 @@ index 0000000..6c7a7ab
 +  g_assert_cmpfloat (fpi_egis0570touch_features_compare (fa, fo), <, 0.5);
 +}
 +
++/* Fuzz-style deserialisation tests: truncations, random lengths, huge w/h and
++ * w*h*2 overflow candidates, NaN/Inf/negative/subnormal quant_scale &
++ * resize_scale, and random byte blobs must all fail closed (NULL / 0.0). */
++static void deserialise_fuzz ()
++{
++  std::vector<uint16_t> frame = noise_frame (314159);
++  std::vector<uint16_t> background (frame.size (), 0);
++  g_autoptr(Egis0570TouchFeatures) valid =
++    fpi_egis0570touch_features_extract (frame.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (valid);
++  g_autoptr(GBytes) good_blob = fpi_egis0570touch_features_serialise (valid);
++  gsize good_size = 0;
++  const auto *good_bytes = static_cast<const guint8 *> (g_bytes_get_data (good_blob, &good_size));
++
++  auto assert_rejected = [&] (const guint8 *data, gsize len) {
++    g_autoptr(GBytes) b = g_bytes_new (data, len);
++    g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_deserialise (b);
++    g_assert_null (f);
++    g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, f), ==, 0.0);
++    g_assert_cmpfloat (fpi_egis0570touch_features_compare (f, valid), ==, 0.0);
++  };
++
++  /* 1) Truncations and over-length trailing bytes. */
++  for (gsize len = 0; len <= 30 && len < good_size; len++)
++    assert_rejected (good_bytes, len);
++  for (gsize len = good_size - 8; len < good_size; len++)
++    assert_rejected (good_bytes, len);
++  for (gsize extra = 1; extra <= 8; extra++)
++    {
++      std::vector<guint8> extended (good_bytes, good_bytes + good_size);
++      extended.resize (good_size + extra, 0xAA);
++      assert_rejected (extended.data (), extended.size ());
++    }
++
++  /* 2) Zero, huge, and w*h*2 overflow dimension candidates. */
++  const uint16_t bad_dims[][2] = {
++    { 0, 0 }, { 0, 25 }, { 54, 0 }, { 4097, 1 }, { 1, 4097 },
++    { 65535, 65535 }, { 65535, 32768 }, { 46341, 46341 }, { 5000, 5000 },
++  };
++  for (const auto &dim : bad_dims)
++    {
++      std::vector<guint8> hdr (good_bytes, good_bytes + good_size);
++      hdr[6] = dim[0] & 0xff; hdr[7] = (dim[0] >> 8) & 0xff;
++      hdr[8] = dim[1] & 0xff; hdr[9] = (dim[1] >> 8) & 0xff;
++      assert_rejected (hdr.data (), hdr.size ());
++      assert_rejected (hdr.data (), 20);
++    }
++
++  /* 3) Bad floating-point scales: NaN, Inf, -Inf, 0, negative, subnormal/tiny. */
++  const float bad_scales[] = {
++    std::numeric_limits<float>::quiet_NaN (),
++    -std::numeric_limits<float>::quiet_NaN (),
++    std::numeric_limits<float>::infinity (),
++    -std::numeric_limits<float>::infinity (),
++    0.0f, -0.0f, -1.0f, -1000.0f,
++    std::numeric_limits<float>::denorm_min (),
++    1e-38f, 1e-10f,
++  };
++  for (float q : bad_scales)
++    {
++      std::vector<guint8> b (good_bytes, good_bytes + good_size);
++      uint32_t bits;
++      memcpy (&bits, &q, sizeof (bits));
++      bits = GUINT32_TO_LE (bits);
++      memcpy (b.data () + 16, &bits, 4); /* quant_scale */
++      assert_rejected (b.data (), b.size ());
++    }
++  const float bad_resize[] = {
++    std::numeric_limits<float>::quiet_NaN (),
++    std::numeric_limits<float>::infinity (),
++    -std::numeric_limits<float>::infinity (),
++    0.0f, -0.5f,
++  };
++  for (float r : bad_resize)
++    {
++      std::vector<guint8> b (good_bytes, good_bytes + good_size);
++      uint32_t bits;
++      memcpy (&bits, &r, sizeof (bits));
++      bits = GUINT32_TO_LE (bits);
++      memcpy (b.data () + 12, &bits, 4); /* resize_scale */
++      assert_rejected (b.data (), b.size ());
++    }
++
++  /* 4) 200 random-byte blobs of random lengths [0, 4096]. */
++  guint32 st = 0x12345678u;
++  auto next_u32 = [&] () {
++    st ^= st << 13; st ^= st >> 17; st ^= st << 5;
++    return st;
++  };
++  for (int i = 0; i < 200; i++)
++    {
++      gsize len = next_u32 () % 4097;
++      std::vector<guint8> rnd (len);
++      for (auto &byte : rnd)
++        byte = static_cast<guint8> (next_u32 () & 0xff);
++      assert_rejected (rnd.data (), rnd.size ());
++    }
++
++  /* 5) 100 blobs with valid magic+version (ET02 v3) and mutated header/payload. */
++  for (int i = 0; i < 100; i++)
++    {
++      gsize len = 20 + (next_u32 () % 256);
++      std::vector<guint8> rnd (len);
++      for (auto &byte : rnd)
++        byte = static_cast<guint8> (next_u32 () & 0xff);
++      memcpy (rnd.data (), good_bytes, 6); /* valid ET02 + version 3 */
++      /* Ensure size mismatch or invalid dimensions/scale doesn't crash even if
++       * a random blob happens to be structurally valid. */
++      g_autoptr(GBytes) b = g_bytes_new (rnd.data (), rnd.size ());
++      g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_deserialise (b);
++      if (f != nullptr)
++        {
++          double s = fpi_egis0570touch_features_compare (valid, f);
++          g_assert_true (std::isfinite (s));
++        }
++    }
++}
++
++/* Fail-closed comparisons: flat/zero-variance blobs and tiny 1x1 blobs must
++ * score 0.0 and never produce NaN/Inf. */
++static void fail_closed_compare ()
++{
++  std::vector<uint16_t> frame = noise_frame (271828);
++  std::vector<uint16_t> background (frame.size (), 0);
++  g_autoptr(Egis0570TouchFeatures) valid =
++    fpi_egis0570touch_features_extract (frame.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (valid);
++
++  auto make_zero_blob = [] (uint16_t w, uint16_t h) {
++    gsize sz = 20 + static_cast<gsize> (w) * h * 2;
++    std::vector<guint8> buf (sz, 0);
++    uint32_t magic = GUINT32_TO_LE (0x45543032u);
++    uint16_t ver = GUINT16_TO_LE (3);
++    uint16_t wle = GUINT16_TO_LE (w), hle = GUINT16_TO_LE (h);
++    float sc = 0.5f, q = 1000.0f;
++    memcpy (buf.data () + 0, &magic, 4);
++    memcpy (buf.data () + 4, &ver, 2);
++    memcpy (buf.data () + 6, &wle, 2);
++    memcpy (buf.data () + 8, &hle, 2);
++    memcpy (buf.data () + 12, &sc, 4);
++    memcpy (buf.data () + 16, &q, 4);
++    return g_bytes_new (buf.data (), buf.size ());
++  };
++
++  g_autoptr(GBytes) z54 = make_zero_blob (54, 25);
++  g_autoptr(Egis0570TouchFeatures) fz = fpi_egis0570touch_features_deserialise (z54);
++  g_assert_nonnull (fz);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, fz), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (fz, valid), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (fz, fz), ==, 0.0);
++
++  g_autoptr(GBytes) z1 = make_zero_blob (1, 1);
++  g_autoptr(Egis0570TouchFeatures) f1 = fpi_egis0570touch_features_deserialise (z1);
++  g_assert_nonnull (f1);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, f1), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (f1, f1), ==, 0.0);
++}
++
++/* Periodic parallel stripes (washboard correlation surface, low PSR) must be
++ * attenuated relative to a unique aperiodic texture self-match (> 0.99). */
++static void psr_attenuates_periodic ()
++{
++  const int W = EGIS0570TOUCH_WIDTH, H = EGIS0570TOUCH_HEIGHT;
++  std::vector<uint16_t> stripes (W * H), background (W * H, 0);
++  for (int y = 0; y < H; y++)
++    for (int x = 0; x < W; x++)
++      stripes[y * W + x] = static_cast<uint16_t> (128.0 + 100.0 * std::sin (2.0 * M_PI * x / 7.0));
++  g_autoptr(Egis0570TouchFeatures) fs =
++    fpi_egis0570touch_features_extract (stripes.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (fs);
++  double periodic_score = fpi_egis0570touch_features_compare (fs, fs);
++  /* Without PSR gating, identical periodic stripes would score ~1.0; PSR
++   * gating attenuates the washboard surface well below 0.8. */
++  g_assert_cmpfloat (periodic_score, >, 0.0);
++  g_assert_cmpfloat (periodic_score, <, 0.8);
++}
++
 +int main (int argc, char **argv)
 +{
 +  g_test_init (&argc, &argv, nullptr);
@@ -2709,5 +3354,8 @@ index 0000000..6c7a7ab
 +  g_test_add_func ("/egis0570touch/storage-roundtrip", storage_roundtrip);
 +  g_test_add_func ("/egis0570touch/mismatched-size", mismatched_size);
 +  g_test_add_func ("/egis0570touch/shift-and-rotation", shift_and_rotation);
++  g_test_add_func ("/egis0570touch/deserialise-fuzz", deserialise_fuzz);
++  g_test_add_func ("/egis0570touch/fail-closed-compare", fail_closed_compare);
++  g_test_add_func ("/egis0570touch/psr-attenuates-periodic", psr_attenuates_periodic);
 +  return g_test_run ();
 +}

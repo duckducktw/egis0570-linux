@@ -1,0 +1,198 @@
+From b329ef2e1c2ede8697d4677e80ecc7ee2e53eedd Mon Sep 17 00:00:00 2001
+From: duckducktw <dianasogooda@gmail.com>
+Date: Tue, 29 Dec 2026 16:19:07 +0800
+Subject: [PATCH 16/17] egis0570touch: add fuzz-style template deserialisation
+ and fail-closed tests
+
+---
+ tests/test-egis0570touch.cpp | 161 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 161 insertions(+)
+
+diff --git a/tests/test-egis0570touch.cpp b/tests/test-egis0570touch.cpp
+index 6c7a7ab8..9b23958b 100644
+--- a/tests/test-egis0570touch.cpp
++++ b/tests/test-egis0570touch.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <algorithm>
++#include <limits>
+ 
+ namespace {
+ 
+@@ -197,6 +198,164 @@ static void shift_and_rotation ()
+   g_assert_cmpfloat (fpi_egis0570touch_features_compare (fa, fo), <, 0.5);
+ }
+ 
++/* Fuzz-style deserialisation tests: truncations, random lengths, huge w/h and
++ * w*h*2 overflow candidates, NaN/Inf/negative/subnormal quant_scale &
++ * resize_scale, and random byte blobs must all fail closed (NULL / 0.0). */
++static void deserialise_fuzz ()
++{
++  std::vector<uint16_t> frame = noise_frame (314159);
++  std::vector<uint16_t> background (frame.size (), 0);
++  g_autoptr(Egis0570TouchFeatures) valid =
++    fpi_egis0570touch_features_extract (frame.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (valid);
++  g_autoptr(GBytes) good_blob = fpi_egis0570touch_features_serialise (valid);
++  gsize good_size = 0;
++  const auto *good_bytes = static_cast<const guint8 *> (g_bytes_get_data (good_blob, &good_size));
++
++  auto assert_rejected = [&] (const guint8 *data, gsize len) {
++    g_autoptr(GBytes) b = g_bytes_new (data, len);
++    g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_deserialise (b);
++    g_assert_null (f);
++    g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, f), ==, 0.0);
++    g_assert_cmpfloat (fpi_egis0570touch_features_compare (f, valid), ==, 0.0);
++  };
++
++  /* 1) Truncations and over-length trailing bytes. */
++  for (gsize len = 0; len <= 30 && len < good_size; len++)
++    assert_rejected (good_bytes, len);
++  for (gsize len = good_size - 8; len < good_size; len++)
++    assert_rejected (good_bytes, len);
++  for (gsize extra = 1; extra <= 8; extra++)
++    {
++      std::vector<guint8> extended (good_bytes, good_bytes + good_size);
++      extended.resize (good_size + extra, 0xAA);
++      assert_rejected (extended.data (), extended.size ());
++    }
++
++  /* 2) Zero, huge, and w*h*2 overflow dimension candidates. */
++  const uint16_t bad_dims[][2] = {
++    { 0, 0 }, { 0, 25 }, { 54, 0 }, { 4097, 1 }, { 1, 4097 },
++    { 65535, 65535 }, { 65535, 32768 }, { 46341, 46341 }, { 5000, 5000 },
++  };
++  for (const auto &dim : bad_dims)
++    {
++      std::vector<guint8> hdr (good_bytes, good_bytes + good_size);
++      hdr[6] = dim[0] & 0xff; hdr[7] = (dim[0] >> 8) & 0xff;
++      hdr[8] = dim[1] & 0xff; hdr[9] = (dim[1] >> 8) & 0xff;
++      assert_rejected (hdr.data (), hdr.size ());
++      assert_rejected (hdr.data (), 20);
++    }
++
++  /* 3) Bad floating-point scales: NaN, Inf, -Inf, 0, negative, subnormal/tiny. */
++  const float bad_scales[] = {
++    std::numeric_limits<float>::quiet_NaN (),
++    -std::numeric_limits<float>::quiet_NaN (),
++    std::numeric_limits<float>::infinity (),
++    -std::numeric_limits<float>::infinity (),
++    0.0f, -0.0f, -1.0f, -1000.0f,
++    std::numeric_limits<float>::denorm_min (),
++    1e-38f, 1e-10f,
++  };
++  for (float q : bad_scales)
++    {
++      std::vector<guint8> b (good_bytes, good_bytes + good_size);
++      uint32_t bits;
++      memcpy (&bits, &q, sizeof (bits));
++      bits = GUINT32_TO_LE (bits);
++      memcpy (b.data () + 16, &bits, 4); /* quant_scale */
++      assert_rejected (b.data (), b.size ());
++    }
++  const float bad_resize[] = {
++    std::numeric_limits<float>::quiet_NaN (),
++    std::numeric_limits<float>::infinity (),
++    -std::numeric_limits<float>::infinity (),
++    0.0f, -0.5f,
++  };
++  for (float r : bad_resize)
++    {
++      std::vector<guint8> b (good_bytes, good_bytes + good_size);
++      uint32_t bits;
++      memcpy (&bits, &r, sizeof (bits));
++      bits = GUINT32_TO_LE (bits);
++      memcpy (b.data () + 12, &bits, 4); /* resize_scale */
++      assert_rejected (b.data (), b.size ());
++    }
++
++  /* 4) 200 random-byte blobs of random lengths [0, 4096]. */
++  guint32 st = 0x12345678u;
++  auto next_u32 = [&] () {
++    st ^= st << 13; st ^= st >> 17; st ^= st << 5;
++    return st;
++  };
++  for (int i = 0; i < 200; i++)
++    {
++      gsize len = next_u32 () % 4097;
++      std::vector<guint8> rnd (len);
++      for (auto &byte : rnd)
++        byte = static_cast<guint8> (next_u32 () & 0xff);
++      assert_rejected (rnd.data (), rnd.size ());
++    }
++
++  /* 5) 100 blobs with valid magic+version (ET02 v3) and mutated header/payload. */
++  for (int i = 0; i < 100; i++)
++    {
++      gsize len = 20 + (next_u32 () % 256);
++      std::vector<guint8> rnd (len);
++      for (auto &byte : rnd)
++        byte = static_cast<guint8> (next_u32 () & 0xff);
++      memcpy (rnd.data (), good_bytes, 6); /* valid ET02 + version 3 */
++      /* Ensure size mismatch or invalid dimensions/scale doesn't crash even if
++       * a random blob happens to be structurally valid. */
++      g_autoptr(GBytes) b = g_bytes_new (rnd.data (), rnd.size ());
++      g_autoptr(Egis0570TouchFeatures) f = fpi_egis0570touch_features_deserialise (b);
++      if (f != nullptr)
++        {
++          double s = fpi_egis0570touch_features_compare (valid, f);
++          g_assert_true (std::isfinite (s));
++        }
++    }
++}
++
++/* Fail-closed comparisons: flat/zero-variance blobs and tiny 1x1 blobs must
++ * score 0.0 and never produce NaN/Inf. */
++static void fail_closed_compare ()
++{
++  std::vector<uint16_t> frame = noise_frame (271828);
++  std::vector<uint16_t> background (frame.size (), 0);
++  g_autoptr(Egis0570TouchFeatures) valid =
++    fpi_egis0570touch_features_extract (frame.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (valid);
++
++  auto make_zero_blob = [] (uint16_t w, uint16_t h) {
++    gsize sz = 20 + static_cast<gsize> (w) * h * 2;
++    std::vector<guint8> buf (sz, 0);
++    uint32_t magic = GUINT32_TO_LE (0x45543032u);
++    uint16_t ver = GUINT16_TO_LE (3);
++    uint16_t wle = GUINT16_TO_LE (w), hle = GUINT16_TO_LE (h);
++    float sc = 0.5f, q = 1000.0f;
++    memcpy (buf.data () + 0, &magic, 4);
++    memcpy (buf.data () + 4, &ver, 2);
++    memcpy (buf.data () + 6, &wle, 2);
++    memcpy (buf.data () + 8, &hle, 2);
++    memcpy (buf.data () + 12, &sc, 4);
++    memcpy (buf.data () + 16, &q, 4);
++    return g_bytes_new (buf.data (), buf.size ());
++  };
++
++  g_autoptr(GBytes) z54 = make_zero_blob (54, 25);
++  g_autoptr(Egis0570TouchFeatures) fz = fpi_egis0570touch_features_deserialise (z54);
++  g_assert_nonnull (fz);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, fz), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (fz, valid), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (fz, fz), ==, 0.0);
++
++  g_autoptr(GBytes) z1 = make_zero_blob (1, 1);
++  g_autoptr(Egis0570TouchFeatures) f1 = fpi_egis0570touch_features_deserialise (z1);
++  g_assert_nonnull (f1);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (valid, f1), ==, 0.0);
++  g_assert_cmpfloat (fpi_egis0570touch_features_compare (f1, f1), ==, 0.0);
++}
++
+ int main (int argc, char **argv)
+ {
+   g_test_init (&argc, &argv, nullptr);
+@@ -206,5 +365,7 @@ int main (int argc, char **argv)
+   g_test_add_func ("/egis0570touch/storage-roundtrip", storage_roundtrip);
+   g_test_add_func ("/egis0570touch/mismatched-size", mismatched_size);
+   g_test_add_func ("/egis0570touch/shift-and-rotation", shift_and_rotation);
++  g_test_add_func ("/egis0570touch/deserialise-fuzz", deserialise_fuzz);
++  g_test_add_func ("/egis0570touch/fail-closed-compare", fail_closed_compare);
+   return g_test_run ();
+ }
+-- 
+2.53.0
+

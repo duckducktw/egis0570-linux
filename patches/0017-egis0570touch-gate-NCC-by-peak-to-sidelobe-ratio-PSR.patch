@@ -1,0 +1,106 @@
+From 425c21f0ce7512948bc10cc33e8046b09a829927 Mon Sep 17 00:00:00 2001
+From: duckducktw <dianasogooda@gmail.com>
+Date: Tue, 29 Dec 2026 16:51:22 +0800
+Subject: [PATCH 17/17] egis0570touch: gate NCC by peak-to-sidelobe ratio (PSR)
+
+---
+ libfprint/drivers/egis0570touch-match.cpp | 26 ++++++++++++++++++++---
+ tests/test-egis0570touch.cpp              | 20 +++++++++++++++++
+ 2 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/libfprint/drivers/egis0570touch-match.cpp b/libfprint/drivers/egis0570touch-match.cpp
+index dc9df002..62ce14b4 100644
+--- a/libfprint/drivers/egis0570touch-match.cpp
++++ b/libfprint/drivers/egis0570touch-match.cpp
+@@ -62,6 +62,14 @@ constexpr double kMinSignalStd = 1e-3;
+  * the suspect B_other/1 press) motivate the 0.50 threshold below. */
+ constexpr double kAngles[] = { -15, -10, -5, 0, 5, 10, 15 };
+ constexpr double kMinOverlap = 0.5;
++/* Peak-to-Sidelobe Ratio (PSR) gating: periodic parallel-ridge coincidences
++ * between unrelated fingers produce high-variance correlation surfaces
++ * (typical PSR 3.8..5.4), while genuine matches peak sharply (PSR >= 7).
++ * Scaling by min(kPsrMaxGain, psr / kPsrRef) and clamping to 1.0 attenuates
++ * low-PSR washboard peaks without changing the v3 template format or 0.49
++ * default threshold. */
++constexpr double kPsrRef = 7.0;
++constexpr double kPsrMaxGain = 1.15;
+ 
+ constexpr uint32_t kBlobMagic = 0x45543032; /* bytes spell "ET02" */
+ constexpr uint16_t kBlobVersion = 3; /* v3: local contrast normalisation */
+@@ -427,7 +435,9 @@ ncc_masked_fft (const ProbeSpectrum &a, const GallerySpectrum &g)
+     return 0.0;
+   const Geometry &geo = geometry (a.h, a.w);
+   double best = -1.0;
+-  bool any_valid = false;
++  double sum_v = 0.0;
++  double sum_v2 = 0.0;
++  size_t count = 0;
+   for (size_t ri = 0; ri < geo.rot.size (); ri++)
+     {
+       const RotationGeom &r = geo.rot[ri];
+@@ -444,13 +454,23 @@ ncc_masked_fft (const ProbeSpectrum &a, const GallerySpectrum &g)
+           const double v = cov / denom;
+           if (std::isfinite (v))
+             {
+-              any_valid = true;
++              sum_v += v;
++              sum_v2 += v * v;
++              count++;
+               if (v > best)
+                 best = v;
+             }
+         }
+     }
+-  return (any_valid && std::isfinite (best)) ? best : 0.0;
++  if (count == 0 || !std::isfinite (best))
++    return 0.0;
++  if (best <= 0.0)
++    return best;
++  const double mean = sum_v / static_cast<double> (count);
++  const double var = std::max (sum_v2 / static_cast<double> (count) - mean * mean, 0.0);
++  const double psr = std::max ((best - mean) / (std::sqrt (var) + 1e-9), 0.0);
++  const double gain = std::min (kPsrMaxGain, psr / kPsrRef);
++  return std::min (1.0, best * gain);
+ }
+ 
+ } /* namespace */
+diff --git a/tests/test-egis0570touch.cpp b/tests/test-egis0570touch.cpp
+index 9b23958b..3c4854d8 100644
+--- a/tests/test-egis0570touch.cpp
++++ b/tests/test-egis0570touch.cpp
+@@ -356,6 +356,25 @@ static void fail_closed_compare ()
+   g_assert_cmpfloat (fpi_egis0570touch_features_compare (f1, f1), ==, 0.0);
+ }
+ 
++/* Periodic parallel stripes (washboard correlation surface, low PSR) must be
++ * attenuated relative to a unique aperiodic texture self-match (> 0.99). */
++static void psr_attenuates_periodic ()
++{
++  const int W = EGIS0570TOUCH_WIDTH, H = EGIS0570TOUCH_HEIGHT;
++  std::vector<uint16_t> stripes (W * H), background (W * H, 0);
++  for (int y = 0; y < H; y++)
++    for (int x = 0; x < W; x++)
++      stripes[y * W + x] = static_cast<uint16_t> (128.0 + 100.0 * std::sin (2.0 * M_PI * x / 7.0));
++  g_autoptr(Egis0570TouchFeatures) fs =
++    fpi_egis0570touch_features_extract (stripes.data (), 1, background.data (), TRUE);
++  g_assert_nonnull (fs);
++  double periodic_score = fpi_egis0570touch_features_compare (fs, fs);
++  /* Without PSR gating, identical periodic stripes would score ~1.0; PSR
++   * gating attenuates the washboard surface well below 0.8. */
++  g_assert_cmpfloat (periodic_score, >, 0.0);
++  g_assert_cmpfloat (periodic_score, <, 0.8);
++}
++
+ int main (int argc, char **argv)
+ {
+   g_test_init (&argc, &argv, nullptr);
+@@ -367,5 +386,6 @@ int main (int argc, char **argv)
+   g_test_add_func ("/egis0570touch/shift-and-rotation", shift_and_rotation);
+   g_test_add_func ("/egis0570touch/deserialise-fuzz", deserialise_fuzz);
+   g_test_add_func ("/egis0570touch/fail-closed-compare", fail_closed_compare);
++  g_test_add_func ("/egis0570touch/psr-attenuates-periodic", psr_attenuates_periodic);
+   return g_test_run ();
+ }
+-- 
+2.53.0
+

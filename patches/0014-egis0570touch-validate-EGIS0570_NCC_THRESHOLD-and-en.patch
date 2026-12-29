@@ -1,0 +1,313 @@
+From cc2c1039576931001915117e7951912a46561f96 Mon Sep 17 00:00:00 2001
+From: duckducktw <dianasogooda@gmail.com>
+Date: Tue, 29 Dec 2026 16:16:53 +0800
+Subject: [PATCH 14/17] egis0570touch: validate EGIS0570_NCC_THRESHOLD and
+ enforce fail-closed matching
+
+---
+ libfprint/drivers/egis0570touch-match.cpp |  28 ++++-
+ libfprint/drivers/egis0570touch.c         |  29 ++++-
+ tests/test-egis0570touch-driver.c         | 129 ++++++++++++++++++++++
+ 3 files changed, 175 insertions(+), 11 deletions(-)
+
+diff --git a/libfprint/drivers/egis0570touch-match.cpp b/libfprint/drivers/egis0570touch-match.cpp
+index fa4bdc1b..dc9df002 100644
+--- a/libfprint/drivers/egis0570touch-match.cpp
++++ b/libfprint/drivers/egis0570touch-match.cpp
+@@ -205,6 +205,8 @@ prepare_hp (const uint16_t *frame, const uint16_t *background)
+ 
+   cv::Mat half;
+   cv::resize (z, half, cv::Size (), kDownscale, kDownscale, cv::INTER_LINEAR);
++  if (half.empty () || !cv::checkRange (half, true))
++    return cv::Mat ();
+   return half;
+ }
+ 
+@@ -425,6 +427,7 @@ ncc_masked_fft (const ProbeSpectrum &a, const GallerySpectrum &g)
+     return 0.0;
+   const Geometry &geo = geometry (a.h, a.w);
+   double best = -1.0;
++  bool any_valid = false;
+   for (size_t ri = 0; ri < geo.rot.size (); ri++)
+     {
+       const RotationGeom &r = geo.rot[ri];
+@@ -435,12 +438,19 @@ ncc_masked_fft (const ProbeSpectrum &a, const GallerySpectrum &g)
+       for (size_t k = 0; k < r.idx.size (); k++)
+         {
+           const double cov = pab[r.idx[k]] - Sa[k] * Sb[k] * r.inv_cnt[k];
+-          const double v = cov / std::sqrt (va[k] * vb[k] + 1e-9);
+-          if (v > best)
+-            best = v;
++          const double denom = std::sqrt (va[k] * vb[k] + 1e-9);
++          if (!std::isfinite (denom) || denom <= 0.0)
++            continue;
++          const double v = cov / denom;
++          if (std::isfinite (v))
++            {
++              any_valid = true;
++              if (v > best)
++                best = v;
++            }
+         }
+     }
+-  return best;
++  return (any_valid && std::isfinite (best)) ? best : 0.0;
+ }
+ 
+ } /* namespace */
+@@ -600,7 +610,8 @@ fpi_egis0570touch_features_deserialise (GBytes *blob) try
+     return nullptr;
+   if (width == 0 || height == 0 || width > 4096 || height > 4096)
+     return nullptr;
+-  if (!std::isfinite (resize_scale) || !std::isfinite (quant_scale) || quant_scale <= 0)
++  if (!std::isfinite (resize_scale) || resize_scale <= 0.0f ||
++      !std::isfinite (quant_scale) || quant_scale < 1e-6f)
+     return nullptr;
+ 
+   const size_t pixels = static_cast<size_t> (width) * height;
+@@ -617,7 +628,10 @@ fpi_egis0570touch_features_deserialise (GBytes *blob) try
+       float *row = features->image.ptr<float> (y);
+       for (int x = 0; x < width; x++)
+         {
+-          row[x] = static_cast<float> (read_i16_le (buffer + offset)) / quant_scale;
++          const float val = static_cast<float> (read_i16_le (buffer + offset)) / quant_scale;
++          if (!std::isfinite (val))
++            return nullptr;
++          row[x] = val;
+           offset += sizeof (int16_t);
+         }
+     }
+@@ -637,6 +651,8 @@ fpi_egis0570touch_features_compare (Egis0570TouchFeatures *probe,
+     return 0.0;
+   if (probe->image.empty () || gallery->image.empty ())
+     return 0.0;
++  if (probe->image.type () != CV_32F || gallery->image.type () != CV_32F)
++    return 0.0;
+   if (probe->image.rows != gallery->image.rows || probe->image.cols != gallery->image.cols)
+     return 0.0;
+ 
+diff --git a/libfprint/drivers/egis0570touch.c b/libfprint/drivers/egis0570touch.c
+index 14405edd..83dd4f17 100644
+--- a/libfprint/drivers/egis0570touch.c
++++ b/libfprint/drivers/egis0570touch.c
+@@ -71,9 +71,18 @@ match_threshold (void)
+   if (override && *override)
+     {
+       char *end = NULL;
++      errno = 0;
+       double value = g_ascii_strtod (override, &end);
+-      if (end != override && isfinite (value))
+-        return value;
++      if (end != override)
++        {
++          while (g_ascii_isspace (*end))
++            end++;
++          if (errno == 0 && *end == '\0' &&
++              isfinite (value) && value > 0.0 && value <= 1.0)
++            return value;
++        }
++      fp_dbg ("ignoring invalid EGIS0570_NCC_THRESHOLD='%s'; using %.2f",
++              override, MATCH_THRESHOLD_DEFAULT);
+     }
+   return MATCH_THRESHOLD_DEFAULT;
+ }
+@@ -284,6 +293,11 @@ gallery_load (GVariant *data)
+       if (f)
+         g_ptr_array_add (g->original, f);
+     }
++  if (g->original->len == 0)
++    {
++      gallery_free (g);
++      return NULL;
++    }
+   if (adapt_enabled ())
+     {
+       g_autoptr(GPtrArray) blobs = adapt_load (data);
+@@ -342,7 +356,9 @@ best_against (Egis0570TouchFeatures *probe, GPtrArray *set, GCancellable *cancel
+     {
+       if (g_cancellable_is_cancelled (cancellable))
+         break;
+-      best = MAX (best, fpi_egis0570touch_features_compare (probe, g_ptr_array_index (set, i)));
++      double s = fpi_egis0570touch_features_compare (probe, g_ptr_array_index (set, i));
++      if (isfinite (s) && s > best)
++        best = s;
+     }
+   return best;
+ }
+@@ -391,6 +407,8 @@ score_print (GPtrArray *probes, guint from, guint to, Gallery *g, double thresho
+              double *best_io, double *best_orig, guint *best_frame)
+ {
+   double best = *best_io;
++  if (!g || !g->original || g->original->len == 0)
++    return best;
+   for (guint f = from; f < to && f < probes->len; f++)
+     {
+       Egis0570TouchFeatures *probe = g_ptr_array_index (probes, f);
+@@ -453,7 +471,7 @@ match_frames (GTask *task, gpointer source_object, gpointer task_data,
+   MatchData *data = task_data;
+   gint winner = -1;
+   double threshold = match_threshold ();
+-  double best = threshold - 1e-9;
++  double best = -1.0;
+   gint64 t0 = g_get_monotonic_time ();
+ 
+   /* The USB state machine is paused until this task finishes. */
+@@ -548,7 +566,8 @@ match_frames (GTask *task, gpointer source_object, gpointer task_data,
+                      threshold, TRUE, cancellable, &sc[i], &orig[i], &frame[i]);
+         fp_info ("pass %u print %u: score %.3f (original-only %.3f, frame %u, %u learned, threshold %.3f)",
+                  pass + 1, i, sc[i], orig[i], probe_slot[frame[i]], gal[i]->learned->len, threshold);
+-        if (sc[i] > best)
++        if (isfinite (sc[i]) && sc[i] > 0.0 && sc[i] >= threshold &&
++            (winner < 0 || sc[i] > best))
+           {
+             best = sc[i];
+             winner = i;
+diff --git a/tests/test-egis0570touch-driver.c b/tests/test-egis0570touch-driver.c
+index c4180523..54b1131a 100644
+--- a/tests/test-egis0570touch-driver.c
++++ b/tests/test-egis0570touch-driver.c
+@@ -426,12 +426,141 @@ no_recalibrate_on_noise (void)
+   stop_verify (self, print, &done);
+ }
+ 
++/* EGIS0570_NCC_THRESHOLD validation: accept (0, 1] with optional whitespace;
++ * reject NaN, Inf, <= 0, > 1, overflow/underflow, and trailing garbage. */
++static void
++threshold_validation (void)
++{
++  const char *bad[] = {
++    "", "   ", "NaN", "nan", "-nan", "inf", "Infinity", "-inf",
++    "-0.1", "-1.0", "0", "0.0", "-0.0", "1.0001", "2.0", "1e500", "1e-500",
++    "0.5abc", "abc", "0,5", "0.49 0.50", NULL
++  };
++  for (guint i = 0; bad[i] != NULL; i++)
++    {
++      g_setenv ("EGIS0570_NCC_THRESHOLD", bad[i], TRUE);
++      g_assert_cmpfloat_with_epsilon (match_threshold (), MATCH_THRESHOLD_DEFAULT, 1e-12);
++    }
++
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "0.55", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.55, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "  0.62  ", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.62, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "0.001", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 0.001, 1e-12);
++  g_setenv ("EGIS0570_NCC_THRESHOLD", "1.0", TRUE);
++  g_assert_cmpfloat_with_epsilon (match_threshold (), 1.0, 1e-12);
++  g_unsetenv ("EGIS0570_NCC_THRESHOLD");
++  g_assert_cmpfloat_with_epsilon (match_threshold (), MATCH_THRESHOLD_DEFAULT, 1e-12);
++}
++
++/* Fail-closed matching: empty template list, corrupt/invalid templates,
++ * mismatched-dimension templates, and all-zero blobs must never accept. */
++static void
++fail_closed_gallery (void)
++{
++  g_autoptr(FpDeviceEgis0570Touch) self = new_device ();
++  guint32 state = 987654321;
++  for (guint i = 0; i < FRAME_PIXELS; i++)
++    {
++      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++      self->frames[i] = state & 255;
++    }
++  for (guint i = 1; i < AUTH_FRAMES; i++)
++    memcpy (self->frames + i * FRAME_PIXELS, self->frames, FRAME_PIXELS * sizeof (*self->frames));
++  self->frame_count = AUTH_FRAMES;
++
++  /* 1) Empty gallery list -> reject (-1). */
++  {
++    g_autoptr(GAsyncResult) result = NULL;
++    g_autoptr(GTask) task = g_task_new (self, NULL, worker_done, &result);
++    MatchData *data = g_new0 (MatchData, 1);
++    data->action = FPI_DEVICE_ACTION_IDENTIFY;
++    data->templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
++    g_task_set_task_data (task, data, (GDestroyNotify) match_data_free);
++    g_task_run_in_thread (task, match_frames);
++    while (!result)
++      g_main_context_iteration (NULL, TRUE);
++    g_autoptr(GError) error = NULL;
++    g_assert_cmpint (g_task_propagate_int (G_TASK (result), &error), ==, -1);
++    g_assert_no_error (error);
++  }
++
++  /* 2) Template with 20 invalid blobs -> gallery_load() returns NULL even if
++   * adaptive side-store is enabled, and match_frames rejects. */
++  {
++    const guint8 junk[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
++    GVariantBuilder builder;
++    g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&builder, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, junk, sizeof (junk), 1));
++    g_autoptr(GVariant) bad_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &builder));
++    g_assert_null (gallery_load (bad_tmpl));
++
++    /* 3) Mismatched-size valid v3 blobs (10x10) and all-zero 54x25 v3 blobs
++     * must score 0.0 and fail closed. */
++    const guint16 mw = 10, mh = 10;
++    gsize msz = 20 + mw * mh * 2;
++    g_autofree guint8 *mblob = g_malloc0 (msz);
++    guint32 magic = GUINT32_TO_LE (0x45543032u);
++    guint16 ver = GUINT16_TO_LE (3);
++    guint16 wle = GUINT16_TO_LE (mw), hle = GUINT16_TO_LE (mh);
++    float sc = 0.5f, q = 1000.0f;
++    memcpy (mblob + 0, &magic, 4);
++    memcpy (mblob + 4, &ver, 2);
++    memcpy (mblob + 6, &wle, 2);
++    memcpy (mblob + 8, &hle, 2);
++    memcpy (mblob + 12, &sc, 4);
++    memcpy (mblob + 16, &q, 4);
++    GVariantBuilder mb;
++    g_variant_builder_init (&mb, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&mb, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, mblob, msz, 1));
++    g_autoptr(GVariant) mis_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &mb));
++
++    const guint16 zw = 54, zh = 25;
++    gsize zsz = 20 + zw * zh * 2;
++    g_autofree guint8 *zblob = g_malloc0 (zsz);
++    wle = GUINT16_TO_LE (zw); hle = GUINT16_TO_LE (zh);
++    memcpy (zblob + 0, &magic, 4);
++    memcpy (zblob + 4, &ver, 2);
++    memcpy (zblob + 6, &wle, 2);
++    memcpy (zblob + 8, &hle, 2);
++    memcpy (zblob + 12, &sc, 4);
++    memcpy (zblob + 16, &q, 4);
++    GVariantBuilder zb;
++    g_variant_builder_init (&zb, G_VARIANT_TYPE ("aay"));
++    for (guint i = 0; i < ENROLL_STAGES; i++)
++      g_variant_builder_add_value (&zb, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, zblob, zsz, 1));
++    g_autoptr(GVariant) zero_tmpl = g_variant_ref_sink (g_variant_new ("(uaay)", 1u, &zb));
++
++    g_autoptr(GAsyncResult) result = NULL;
++    g_autoptr(GTask) task = g_task_new (self, NULL, worker_done, &result);
++    MatchData *data = g_new0 (MatchData, 1);
++    data->action = FPI_DEVICE_ACTION_IDENTIFY;
++    data->templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
++    g_ptr_array_add (data->templates, g_variant_ref (bad_tmpl));
++    g_ptr_array_add (data->templates, g_variant_ref (mis_tmpl));
++    g_ptr_array_add (data->templates, g_variant_ref (zero_tmpl));
++    g_task_set_task_data (task, data, (GDestroyNotify) match_data_free);
++    g_task_run_in_thread (task, match_frames);
++    while (!result)
++      g_main_context_iteration (NULL, TRUE);
++    g_autoptr(GError) error = NULL;
++    g_assert_cmpint (g_task_propagate_int (G_TASK (result), &error), ==, -1);
++    g_assert_no_error (error);
++  }
++  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, NULL));
++}
++
+ int
+ main (int argc, char **argv)
+ {
+   g_test_init (&argc, &argv, NULL);
+   g_test_add_func ("/egis0570touch/defaults", defaults);
++  g_test_add_func ("/egis0570touch/threshold-validation", threshold_validation);
+   g_test_add_func ("/egis0570touch/learned-margin", learned_margin);
++  g_test_add_func ("/egis0570touch/fail-closed-gallery", fail_closed_gallery);
+   g_test_add_func ("/egis0570touch/recalibrate-bad-reference", recalibrate_after_bad_reference);
+   g_test_add_func ("/egis0570touch/no-recalibrate-on-noise", no_recalibrate_on_noise);
+   /* Tests must never read or write the real adaptive store. */
+-- 
+2.53.0
+
