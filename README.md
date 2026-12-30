@@ -7,9 +7,18 @@ The stock libfprint `egis0570` driver treats this sensor as a swipe reader:
 enrollment succeeds, verification almost never does. This repository is a set
 of patches for libfprint that turn it into a working touch reader.
 
-- Tested hardware: Acer Swift 3 **SF314-51** (this repo), Acer Swift 1
-  **SF114-32** (keno2003, patches 0001–0004).
+- Tested hardware: **only** Acer Swift 3 **SF314-51** (author's laptop, this
+  repo). Do not assume it behaves the same elsewhere.
+- Acer Swift 1 **SF114-32**: keno2003, patches 0001–0004.
+- Community report, works with `./install.sh`: Swift 3 SF314-54G, Xubuntu
+  24.04 ([issue #1](https://github.com/duckducktw/egis0570-linux/issues/1)).
 - Reported with the same sensor, untested: Swift 3 SF314-52, SF314-57.
+
+> **Safety / scope:** the author has only used this on the SF314-51. If you
+> care about security, weigh whether to use fingerprint unlock at all: this is
+> an experimental, single-user driver with no liveness detection, and its
+> thresholds come from 41 impostor presses, which cannot establish a
+> false-accept rate. Keep your password enabled.
 
 ## Status
 
